@@ -4,7 +4,7 @@
 ## 项目目的
 探索Deja Vu实验，并且轻量化复现。
 
-当前第一阶段目标：验证Deja Vu论文中的上下文稀疏性是否在本地OPT小模型中存在，优先做oracle验证，暂不训练sparsity predictor。
+当前第一阶段目标：验证Deja Vu论文中的稀疏性现象是否在本地OPT小模型中存在。推荐顺序是先测dense模型中组件重要性是否集中，再做oracle contextual sparsity验证，最后训练sparsity predictor。
 
 ## 项目依赖
 使用uv管理python项目。
@@ -21,12 +21,23 @@
 ## 项目结构
 - models/： 是从transformers库提取的模型结构代码
 - reference/： Deja Vu的论文和实验代码
+- experiments/component_sparsity/：MLP neurons和Attention heads原生重要性集中度测量
+  - analyze_components.py：主实验CLI，只运行dense forward并记录组件importance统计
+  - metrics.py：coverage/top1_share/entropy/effective_count/gini/zero_ratio等指标
+  - README.md：实验说明、指标解释和运行命令
 - experiments/contextual_sparsity/：上下文稀疏性oracle验证实验代码
   - run_oracle_sparsity.py：主实验CLI
   - data.py：使用datasets读取本地wikitext/c4并构造token blocks
   - hooks.py：通过forward hooks记录dense oracle mask并应用sparse mask
   - metrics.py：聚合loss/ppl/KL/logit MSE/top-1 agreement/layer coverage等指标
   - README.md：实验说明和运行命令
+- experiments/predictor/：DejaVu predictor训练和验证实验代码
+  - collect_data.py：收集每层MLP/Attention predictor训练数据
+  - train_predictor.py：训练单层MLP或Attention predictor
+  - eval_predictor.py：评估predictor mask的分类指标和端到端loss
+  - models.py：DejaVu低秩线性predictor结构
+  - hooks.py：predictor数据收集、mask记录和mask应用hooks
+  - report/analysis.md：opt-125m/350m/1.3b/6.7b predictor闭环实验结论
 
 ## 项目数据
 ### 数据集
@@ -35,6 +46,7 @@
 -  ~/datasets/c4
 
 默认实验优先使用wikitext validation；c4可作为复核数据集。
+predictor训练数据应优先从wikitext train或C4 train shard收集，端到端评估再使用wikitext validation，避免训练和评估使用同一批token。
 
 ### 模型权重
 使用opt模型，准备了opt-125m opt-350m opt-1.3b opt-6.7b的权重
@@ -44,6 +56,34 @@
 -  ~/models/opt-6.7b
 
 默认优先跑opt-125m和opt-350m；opt-1.3b和opt-6.7b通过同一实验脚本支持，但需要注意GPU显存。
+
+## 前置实验：组件原生稀疏性测量
+实验目录：`experiments/component_sparsity/`
+
+核心思路：
+1. 只运行dense forward，不应用sparse mask。
+2. MLP importance使用`activation(fc1_output).abs()`。
+3. Attention importance使用`out_proj`前每个head output的L2 norm。
+4. 输出每层coverage、top1_share、normalized_entropy、effective_fraction、gini；MLP额外输出zero_ratio和near_zero_ratio。
+
+默认运行命令：
+```bash
+uv run python experiments/component_sparsity/analyze_components.py \
+  --models opt-125m opt-350m \
+  --dataset wikitext \
+  --split validation \
+  --seq-len 256 \
+  --num-sequences 64 \
+  --batch-size 1 \
+  --device cuda \
+  --dtype float16 \
+  --output-dir outputs/component_sparsity
+```
+
+实验输出：
+- summary.json：参数和全局聚合结果
+- results.csv：按模型、组件和keep_frac聚合的结果
+- layer_stats.jsonl：每层、每种keep_frac的统计
 
 ## 当前实验：上下文稀疏性oracle验证
 实验目录：`experiments/contextual_sparsity/`
@@ -91,6 +131,9 @@ uv run python experiments/contextual_sparsity/run_oracle_sparsity.py \
 - layer_stats.jsonl：每层retained fraction和coverage
 
 ## 工作约定
-- 不要直接修改`models/opt/modeling_opt.py`来实现当前oracle实验；优先通过实验目录中的hooks注入行为。
+- 实验推进顺序：component sparsity -> oracle contextual sparsity -> predictor。
+- 不要直接修改`models/opt/modeling_opt.py`来实现当前稀疏性实验；优先通过实验目录中的hooks注入或记录行为。
 - `outputs/`为实验产物目录，不应纳入版本控制。
-- 后续若进入predictor训练阶段，应基于oracle实验中确认的MLP/attention稀疏指标设计数据收集和训练脚本。
+- predictor训练阶段位于`experiments/predictor/`；当前已完成opt-125m、opt-350m、opt-1.3b、opt-6.7b闭环。
+- DejaVu predictor结构按低秩线性复现：`Linear(hidden, rank, bias=False) -> Linear(rank, target, bias=False)`，默认rank=1000。
+- 当前predictor实验结论：Attention predictor可复现一定有效性；MLP predictor在`importance > 0`训练标签和top-k推理设置下端到端失效，combined结果主要被MLP predictor拖垮。
