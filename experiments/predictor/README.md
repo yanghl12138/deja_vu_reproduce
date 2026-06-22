@@ -1,22 +1,31 @@
 # DejaVu Predictor Experiments
 
-This directory reproduces the DejaVu sparsity predictor training loop for OPT.
+This directory reproduces the DejaVu sparsity predictor training loop for
+decoder-only LMs. The OPT path keeps the original ReLU FFN semantics; LLaMA2 is
+supported through separate SwiGLU hooks.
 It trains per-layer low-rank linear predictors for:
 
-- MLP neurons: predict important `fc1` activation neurons.
+- MLP neurons: predict important FFN intermediate units.
 - Attention heads: predict important attention heads from head output norms.
 
 MLP and attention experiments can be run independently. This is useful because
 MLP sparsity is much stronger in the oracle experiments, while attention heads
 usually need a more conservative keep fraction.
 
+Predictors can also be trained in same-layer or cross-layer mode. Same-layer is
+the default: layer `l` uses features from layer `l` to predict layer `l`
+importance. Cross-layer mode is enabled with `--feature-kind` and
+`--feature-layer`, for example using `attn@(l-1)` features to predict MLP
+importance at layer `l`.
+
 Each predictor is evaluated in two ways:
 
 - Classification quality against oracle masks: recall@k, precision@k, coverage.
 - End-to-end sparse forward quality: dense vs oracle sparse vs predictor sparse loss.
 
-The first supported target is `opt-125m`; the CLIs accept other local OPT
-checkpoints as long as GPU memory is sufficient.
+The first supported target was `opt-125m`; the CLIs also accept local OPT
+checkpoints and the local LLaMA2-7B checkpoint at
+`/home/yang/models/Llama-2-7b-chat-hf` as long as GPU memory is sufficient.
 
 Current four-model results are summarized in
 `experiments/predictor/report/analysis.md`.
@@ -55,6 +64,31 @@ The collector writes one directory per layer:
 - `attn_features.pt`
 - `attn_importance.pt`
 - `metadata.json`
+
+### LLaMA2-7B Data Collection
+
+For LLaMA2, the collector uses different hook points:
+
+- MLP feature: hidden state entering the MLP block, captured before
+  `post_attention_layernorm`.
+- MLP importance: `abs(down_proj input)`, i.e.
+  `abs(silu(gate_proj(x)) * up_proj(x))`.
+- Attention feature: hidden state entering the attention block, captured before
+  `input_layernorm`.
+- Attention importance: per-head norm at `self_attn.o_proj` input.
+
+The default LLaMA2 collect script uses C4 train and flushes shards during
+collection to limit host memory:
+
+```bash
+bash scripts/predictor_collect_llama2_7b.sh
+```
+
+Useful overrides:
+
+```bash
+NUM_SEQUENCES=64 SEQ_LEN=128 FLUSH_EVERY=1 bash scripts/predictor_collect_llama2_7b.sh
+```
 
 ## 2. Train Predictors
 
@@ -96,8 +130,102 @@ uv run python experiments/predictor/train_predictor.py \
   --output-dir outputs/predictors_mlp_topk/opt-125m
 ```
 
+For the importance-weighted BCE ablation, keep the same top-k labels but weight
+elementwise BCE by normalized activation importance:
+
+```bash
+uv run python experiments/predictor/train_predictor.py \
+  --kind mlp \
+  --model opt-125m \
+  --layer 0 \
+  --data-dir outputs/predictor_data/opt-125m/wikitext_train \
+  --rank 1000 \
+  --epochs 5 \
+  --batch-size 512 \
+  --lr 1e-4 \
+  --mlp-keep-frac 0.10 \
+  --mlp-label-strategy topk \
+  --loss-type importance_weighted_bce \
+  --selection-metric coverage_recall \
+  --output-dir outputs/predictors_mlp_importance_weighted/opt-125m
+```
+
+The importance weights are clipped by `--importance-weight-max`, default `10.0`.
+
 For a single attention layer, switch `--kind attn` and use
 `--attn-keep-frac 0.50`.
+
+### LLaMA2-7B Predictor Training
+
+LLaMA2/SwiGLU MLP activations are usually not exactly zero, so the original
+DejaVu MLP label `importance > 0` can become nearly all-positive. Keep it as the
+paper-consistent baseline, and run a separate top-k label baseline for a usable
+SwiGLU comparison:
+
+```bash
+bash scripts/predictor_train_llama2_7b_mlp_nonzero.sh
+bash scripts/predictor_train_llama2_7b_mlp_topk.sh
+bash scripts/predictor_train_llama2_7b_attn.sh
+```
+
+Defaults:
+
+- MLP keep fraction: `0.30`
+- Attention keep fraction: `0.75`
+- Rank: `1000`
+- Epochs: `5`
+- Data dir: `outputs/predictor_data/Llama-2-7b-chat-hf/c4_train_256`
+
+For a quick layer-0 smoke train:
+
+```bash
+LAYERS=1 EPOCHS=1 BATCH_SIZE=128 bash scripts/predictor_train_llama2_7b_mlp_topk.sh
+LAYERS=1 EPOCHS=1 BATCH_SIZE=128 bash scripts/predictor_train_llama2_7b_attn.sh
+```
+
+For cross-layer MLP prediction, keep `--kind mlp` as the target and pass an
+explicit feature source. The following predicts target MLP layer 1 from the
+previous attention block input, layer 0:
+
+```bash
+uv run python experiments/predictor/train_predictor.py \
+  --kind mlp \
+  --model opt-1.3b \
+  --layer 1 \
+  --feature-kind attn \
+  --feature-layer 0 \
+  --data-dir outputs/predictor_data/opt-1.3b/c4_train_1024 \
+  --rank 1000 \
+  --epochs 10 \
+  --batch-size 512 \
+  --lr 1e-4 \
+  --mlp-label-strategy nonzero \
+  --output-dir outputs/predictors_cross_layer_c4_1024_epochs10/opt-1.3b
+```
+
+The checkpoint records both target and feature source metadata, so
+`eval_predictor.py` can apply the same mapping during dense mask recording and
+sparse forward.
+
+For cross-layer attention prediction, keep `--kind attn` as the target and use
+the previous attention block input as the feature source. The following predicts
+target attention layer 1 from attention layer 0 features:
+
+```bash
+uv run python experiments/predictor/train_predictor.py \
+  --kind attn \
+  --model opt-1.3b \
+  --layer 1 \
+  --feature-kind attn \
+  --feature-layer 0 \
+  --data-dir outputs/predictor_data/opt-1.3b/c4_train_1024 \
+  --rank 1000 \
+  --epochs 10 \
+  --batch-size 512 \
+  --lr 1e-4 \
+  --attn-keep-frac 0.50 \
+  --output-dir outputs/predictors_attn_cross_layer_c4_1024_epochs10/opt-1.3b
+```
 
 Predictor training data should be collected from `train`, while end-to-end
 LM evaluation should stay on `validation`. This avoids training the predictor
@@ -109,6 +237,8 @@ All-layer scripts:
 bash scripts/predictor_train_125m_mlp.sh
 bash scripts/predictor_train_125m_attn.sh
 bash scripts/predictor_train_125m_mlp_topk.sh
+bash scripts/predictor_train_125m_mlp_topk_coverage.sh
+bash scripts/predictor_train_125m_mlp_importance_weighted.sh
 ```
 
 These can be run independently. You do not need attention checkpoints to
@@ -145,7 +275,7 @@ This keeps adjacent tokens from the same token block in the same split. Use
 Checkpoint selection is configurable:
 
 ```text
---selection-metric recall_at_k|coverage_recall|val_loss|val_weighted_loss
+--selection-metric recall_at_k|coverage_recall|val_loss|val_weighted_loss|val_objective_loss
 ```
 
 Each layer writes `layer_<idx>.pt` for eval compatibility, plus explicit
@@ -155,7 +285,38 @@ For the top-k label epoch ablation:
 
 ```bash
 bash scripts/predictor_train_125m_mlp_topk_epochs20.sh
+bash scripts/predictor_train_125m_mlp_topk_coverage_epochs20.sh
+bash scripts/predictor_train_125m_mlp_importance_weighted_epochs20.sh
+bash scripts/predictor_train_125m_mlp_importance_weighted_epochs50.sh
+bash scripts/predictor_train_125m_mlp_importance_weighted_epochs100.sh
 ```
+
+The `topk_coverage` variants keep the same top-k BCE training labels but choose
+`layer_<idx>.pt` by validation `coverage_recall` instead of `recall_at_k`.
+The `importance_weighted` variants additionally change the training objective
+to importance-weighted BCE and keep `coverage_recall` checkpoint selection.
+The 50/100 epoch scripts are long-epoch ablations for checking whether the
+importance-weighted objective continues to improve end-to-end sparse forward.
+
+For the original-method cross-layer validation on the strongest 1.3B baseline:
+
+```bash
+bash scripts/predictor_train_1.3b_mlp_cross_layer_c4_1024_epochs10.sh
+```
+
+This trains target layers 1..23 only, because target layer 0 has no previous
+layer feature source in this setup.
+
+For attention same-layer vs cross-layer validation on the same 1.3B C4/1024
+baseline:
+
+```bash
+bash scripts/predictor_train_1.3b_attn_same_layer_c4_1024_epochs10.sh
+bash scripts/predictor_train_1.3b_attn_cross_layer_c4_1024_epochs10.sh
+```
+
+These train attention target layers 1..23. The cross-layer variant predicts
+target attention layer `l` from `attn@(l-1)` features.
 
 ## 3. Evaluate
 
@@ -216,11 +377,69 @@ uv run python experiments/predictor/eval_predictor.py \
 
 For smoke tests with only layer 0 checkpoints, pass `--allow-missing-layers`.
 
+For LLaMA2-7B, evaluate MLP and attention separately first:
+
+```bash
+bash scripts/predictor_eval_llama2_7b_mlp_nonzero.sh
+bash scripts/predictor_eval_llama2_7b_mlp_topk.sh
+bash scripts/predictor_eval_llama2_7b_attn.sh
+```
+
+For layer-0 smoke eval after a one-layer train:
+
+```bash
+LAYER_END=1 NUM_SEQUENCES=1 SEQ_LEN=64 bash scripts/predictor_eval_llama2_7b_mlp_topk.sh
+LAYER_END=1 NUM_SEQUENCES=1 SEQ_LEN=64 bash scripts/predictor_eval_llama2_7b_attn.sh
+```
+
+The eval outputs are unchanged from the OPT path: `summary.json`,
+`layer_metrics.jsonl`, and `results.csv`.
+
+For fair same-layer vs cross-layer comparison, restrict eval to the same target
+layer range with `--layer-start` and `--layer-end`. The 1.3B C4/1024 scripts run
+the MLP keep sweep for target layers 1..23:
+
+```bash
+bash scripts/predictor_eval_1.3b_mlp_same_layer_c4_1024_layer1_23_sweep.sh
+bash scripts/predictor_eval_1.3b_mlp_cross_layer_c4_1024_sweep.sh
+bash scripts/predictor_compare_1.3b_mlp_cross_layer_c4_1024.sh
+```
+
+The compare script writes:
+
+```text
+outputs/predictor_eval_cross_layer_c4_1024_epochs10/opt-1.3b_mlp_same_vs_cross_layer_compare.csv
+```
+
+The attention cross-layer scripts run `attn_keep_frac=0.25,0.30,0.50` for the
+same target layer range:
+
+```bash
+bash scripts/predictor_eval_1.3b_attn_same_layer_c4_1024_layer1_23_sweep.sh
+bash scripts/predictor_eval_1.3b_attn_cross_layer_c4_1024_sweep.sh
+bash scripts/predictor_compare_1.3b_attn_cross_layer_c4_1024.sh
+```
+
+The attention compare script writes:
+
+```text
+outputs/predictor_eval_attn_cross_layer_c4_1024_epochs10/opt-1.3b_attn_same_vs_cross_layer_compare.csv
+```
+
 Top-k MLP label eval:
 
 ```bash
 bash scripts/predictor_eval_125m_mlp_topk.sh
 bash scripts/predictor_eval_125m_mlp_topk_epochs20.sh
+bash scripts/predictor_eval_125m_mlp_topk_coverage.sh
+bash scripts/predictor_eval_125m_mlp_topk_coverage_epochs20.sh
+bash scripts/predictor_compare_125m_mlp_topk_selection.sh
+bash scripts/predictor_eval_125m_mlp_importance_weighted.sh
+bash scripts/predictor_eval_125m_mlp_importance_weighted_epochs20.sh
+bash scripts/predictor_eval_125m_mlp_importance_weighted_epochs50.sh
+bash scripts/predictor_eval_125m_mlp_importance_weighted_epochs100.sh
+bash scripts/predictor_compare_125m_mlp_importance_weighted.sh
+bash scripts/predictor_compare_125m_mlp_importance_weighted_long_epochs.sh
 ```
 
 ## Notes

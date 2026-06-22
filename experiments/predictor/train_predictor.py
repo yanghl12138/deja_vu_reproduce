@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 PREDICTOR_DIR = Path(__file__).resolve().parent
 
-from dataset import PredictorLayerDataset, labels_from_importance, load_layer_tensors, topk_mask  # noqa: E402
+from dataset import PredictorLayerDataset, labels_from_importance, load_paired_tensors, topk_mask  # noqa: E402
 
 
 def _load_local_models_module():
@@ -39,7 +39,19 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train one DejaVu low-rank predictor layer.")
     parser.add_argument("--kind", choices=["mlp", "attn"], required=True)
     parser.add_argument("--model", default="opt-125m")
-    parser.add_argument("--layer", type=int, required=True)
+    parser.add_argument("--layer", type=int, required=True, help="Target layer whose sparsity labels are predicted.")
+    parser.add_argument(
+        "--feature-kind",
+        choices=["mlp", "attn"],
+        default=None,
+        help="Feature source kind. Defaults to --kind for same-layer DejaVu predictor training.",
+    )
+    parser.add_argument(
+        "--feature-layer",
+        type=int,
+        default=None,
+        help="Feature source layer. Defaults to --layer for same-layer DejaVu predictor training.",
+    )
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--rank", type=int, default=1000)
     parser.add_argument("--epochs", type=int, default=5)
@@ -61,6 +73,18 @@ def parse_args() -> argparse.Namespace:
         help="MLP labels: DejaVu-style nonzero activation labels or top-k importance labels.",
     )
     parser.add_argument("--attn-keep-frac", type=float, default=0.50)
+    parser.add_argument(
+        "--loss-type",
+        choices=["pos_weighted_bce", "importance_weighted_bce"],
+        default="pos_weighted_bce",
+        help="Training objective. importance_weighted_bce weights elementwise BCE by normalized importance.",
+    )
+    parser.add_argument(
+        "--importance-weight-max",
+        type=float,
+        default=10.0,
+        help="Maximum elementwise importance weight before weighted averaging. Use <=0 to disable clipping.",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--output-dir", default="outputs/predictors/opt-125m")
     parser.add_argument(
@@ -75,7 +99,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--selection-metric",
-        choices=["recall_at_k", "coverage_recall", "val_loss", "val_weighted_loss"],
+        choices=["recall_at_k", "coverage_recall", "val_loss", "val_weighted_loss", "val_objective_loss"],
         default="recall_at_k",
         help="Metric used to choose layer_<idx>.pt and layer_<idx>_best.pt.",
     )
@@ -108,7 +132,7 @@ def split_indices(n: int, valid_ratio: float, seed: int, group_size: int = 1) ->
 def selection_is_better(metric_name: str, current: float, best: float | None) -> bool:
     if best is None:
         return True
-    if metric_name in {"val_loss", "val_weighted_loss"}:
+    if metric_name in {"val_loss", "val_weighted_loss", "val_objective_loss"}:
         return current < best
     return current > best
 
@@ -134,11 +158,54 @@ def prepare_csv_for_append(path: Path, fieldnames: list[str]) -> bool:
     return True
 
 
+def safe_name(value: str) -> str:
+    return value.replace("/", "_").replace("\\", "_")
+
+
+def importance_weight_tensor(importance: torch.Tensor, keep_frac: float, max_weight: float) -> torch.Tensor:
+    oracle_mask = topk_mask(importance.detach(), keep_frac)
+    selected_count = oracle_mask.sum(dim=-1, keepdim=True).clamp_min(1)
+    selected_sum = importance.masked_fill(~oracle_mask, 0.0).sum(dim=-1, keepdim=True)
+    topk_mean = (selected_sum / selected_count).clamp_min(1e-8)
+    weights = 1.0 + (importance / topk_mean).clamp_min(0.0)
+    if max_weight > 0:
+        weights = weights.clamp(max=max_weight)
+    return weights
+
+
+def objective_bce_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    importance: torch.Tensor,
+    pos_weight: torch.Tensor,
+    keep_frac: float,
+    loss_type: str,
+    importance_weight_max: float,
+) -> torch.Tensor:
+    if loss_type == "pos_weighted_bce":
+        return F.binary_cross_entropy_with_logits(logits, labels, pos_weight=pos_weight, reduction="mean")
+    if loss_type == "importance_weighted_bce":
+        bce = F.binary_cross_entropy_with_logits(logits, labels, pos_weight=pos_weight, reduction="none")
+        weights = importance_weight_tensor(importance, keep_frac, importance_weight_max)
+        return (bce * weights).sum() / weights.sum().clamp_min(1e-8)
+    raise ValueError(f"Unsupported loss type: {loss_type}")
+
+
 @torch.no_grad()
-def evaluate(model, loader, device: torch.device, kind: str, keep_frac: float, pos_weight=None) -> dict[str, float]:
+def evaluate(
+    model,
+    loader,
+    device: torch.device,
+    kind: str,
+    keep_frac: float,
+    pos_weight=None,
+    loss_type: str = "pos_weighted_bce",
+    importance_weight_max: float = 10.0,
+) -> dict[str, float]:
     model.eval()
     loss_sum = 0.0
     weighted_loss_sum = 0.0
+    objective_loss_sum = 0.0
     selected = 0.0
     oracle_total = 0.0
     pred_total = 0.0
@@ -154,8 +221,18 @@ def evaluate(model, loader, device: torch.device, kind: str, keep_frac: float, p
         logits = model(features)
         loss = F.binary_cross_entropy_with_logits(logits, labels, reduction="mean")
         weighted_loss = F.binary_cross_entropy_with_logits(logits, labels, pos_weight=pos_weight, reduction="mean")
+        objective_loss = objective_bce_loss(
+            logits,
+            labels,
+            importance,
+            pos_weight,
+            keep_frac,
+            loss_type,
+            importance_weight_max,
+        )
         loss_sum += loss.item()
         weighted_loss_sum += weighted_loss.item()
+        objective_loss_sum += objective_loss.item()
         batches += 1
 
         pred_mask = topk_mask(logits.detach().cpu(), keep_frac).to(device)
@@ -171,6 +248,7 @@ def evaluate(model, loader, device: torch.device, kind: str, keep_frac: float, p
     return {
         "loss": loss_sum / max(1, batches),
         "weighted_loss": weighted_loss_sum / max(1, batches),
+        "objective_loss": objective_loss_sum / max(1, batches),
         "recall_at_k": selected / oracle_total if oracle_total else 1.0,
         "precision_at_k": selected / pred_total if pred_total else 1.0,
         "predictor_coverage": pred_importance / total_importance if total_importance else 1.0,
@@ -187,7 +265,15 @@ def main() -> None:
 
     device = torch.device(args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu")
     keep_frac = args.mlp_keep_frac if args.kind == "mlp" else args.attn_keep_frac
-    features, importance, metadata = load_layer_tensors(args.data_dir, args.layer, args.kind)
+    feature_kind = args.feature_kind or args.kind
+    feature_layer = args.feature_layer if args.feature_layer is not None else args.layer
+    features, importance, metadata = load_paired_tensors(
+        args.data_dir,
+        feature_layer=feature_layer,
+        feature_kind=feature_kind,
+        target_layer=args.layer,
+        target_kind=args.kind,
+    )
     labels = labels_from_importance(
         args.kind,
         importance,
@@ -220,8 +306,9 @@ def main() -> None:
     log_root = Path(args.log_dir).expanduser().resolve() if args.log_dir else output_root / "logs"
     log_root.mkdir(parents=True, exist_ok=True)
     label_tag = args.mlp_label_strategy if args.kind == "mlp" else "topk"
+    model_tag = safe_name(args.model)
     run_name = args.run_name or (
-        f"{args.model}_{args.kind}_{label_tag}_layer_{args.layer}_rank_{args.rank}_epochs_{args.epochs}"
+        f"{model_tag}_{args.kind}_{label_tag}_layer_{args.layer}_from_{feature_kind}_{feature_layer}_rank_{args.rank}_epochs_{args.epochs}"
     )
     epoch_log_csv = log_root / f"{run_name}.csv"
     epoch_log_jsonl = log_root / f"{run_name}.jsonl"
@@ -234,27 +321,50 @@ def main() -> None:
         model.train()
         train_loss = 0.0
         train_weighted_loss = 0.0
+        train_objective_loss = 0.0
         steps = 0
-        for batch_features, batch_labels, _ in tqdm(train_loader, desc=f"epoch {epoch + 1}", leave=False):
+        for batch_features, batch_labels, batch_importance in tqdm(train_loader, desc=f"epoch {epoch + 1}", leave=False):
             batch_features = batch_features.to(device)
             batch_labels = batch_labels.to(device)
+            batch_importance = batch_importance.to(device)
             logits = model(batch_features)
             unweighted_loss = F.binary_cross_entropy_with_logits(logits, batch_labels, reduction="mean")
-            loss = F.binary_cross_entropy_with_logits(logits, batch_labels, pos_weight=pos_weight)
+            weighted_loss = F.binary_cross_entropy_with_logits(logits, batch_labels, pos_weight=pos_weight)
+            loss = objective_bce_loss(
+                logits,
+                batch_labels,
+                batch_importance,
+                pos_weight,
+                keep_frac,
+                args.loss_type,
+                args.importance_weight_max,
+            )
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             train_loss += unweighted_loss.item()
-            train_weighted_loss += loss.item()
+            train_weighted_loss += weighted_loss.item()
+            train_objective_loss += loss.item()
             steps += 1
 
-        valid_metrics = evaluate(model, valid_loader, device, args.kind, keep_frac, pos_weight=pos_weight)
+        valid_metrics = evaluate(
+            model,
+            valid_loader,
+            device,
+            args.kind,
+            keep_frac,
+            pos_weight=pos_weight,
+            loss_type=args.loss_type,
+            importance_weight_max=args.importance_weight_max,
+        )
         metrics = {
             "epoch": epoch + 1,
             "train_loss": train_loss / max(1, steps),
             "train_weighted_loss": train_weighted_loss / max(1, steps),
+            "train_objective_loss": train_objective_loss / max(1, steps),
             "val_loss": valid_metrics["loss"],
             "val_weighted_loss": valid_metrics["weighted_loss"],
+            "val_objective_loss": valid_metrics["objective_loss"],
             "recall_at_k": valid_metrics["recall_at_k"],
             "precision_at_k": valid_metrics["precision_at_k"],
             "predictor_coverage": valid_metrics["predictor_coverage"],
@@ -274,14 +384,20 @@ def main() -> None:
                 "model",
                 "kind",
                 "layer",
+                "feature_kind",
+                "feature_layer",
                 "rank",
                 "keep_frac",
                 "label_strategy",
+                "loss_type",
+                "importance_weight_max",
                 "epoch",
                 "train_loss",
                 "train_weighted_loss",
+                "train_objective_loss",
                 "val_loss",
                 "val_weighted_loss",
+                "val_objective_loss",
                 "recall_at_k",
                 "precision_at_k",
                 "oracle_coverage",
@@ -295,9 +411,13 @@ def main() -> None:
                 "model": args.model,
                 "kind": args.kind,
                 "layer": args.layer,
+                "feature_kind": feature_kind,
+                "feature_layer": feature_layer,
                 "rank": args.rank,
                 "keep_frac": keep_frac,
                 "label_strategy": label_tag,
+                "loss_type": args.loss_type,
+                "importance_weight_max": args.importance_weight_max,
                 **metrics,
             }
             writer.writerow(
@@ -310,9 +430,13 @@ def main() -> None:
                         "model": args.model,
                         "kind": args.kind,
                         "layer": args.layer,
+                        "feature_kind": feature_kind,
+                        "feature_layer": feature_layer,
                         "rank": args.rank,
                         "keep_frac": keep_frac,
                         "label_strategy": label_tag,
+                        "loss_type": args.loss_type,
+                        "importance_weight_max": args.importance_weight_max,
                         "selection_metric": args.selection_metric,
                         "split_unit": args.split_unit,
                         **metrics,
@@ -331,11 +455,17 @@ def main() -> None:
         "kind": args.kind,
         "model": args.model,
         "layer": args.layer,
+        "feature_kind": feature_kind,
+        "feature_layer": feature_layer,
+        "target_kind": args.kind,
+        "target_layer": args.layer,
         "rank": args.rank,
         "input_dim": input_dim,
         "output_dim": output_dim,
         "keep_frac": keep_frac,
         "label_strategy": label_tag,
+        "loss_type": args.loss_type,
+        "importance_weight_max": args.importance_weight_max,
         "metadata": metadata,
         "history": history,
         "split_unit": args.split_unit,
@@ -363,9 +493,13 @@ def main() -> None:
         "model",
         "kind",
         "layer",
+        "feature_kind",
+        "feature_layer",
         "rank",
         "keep_frac",
         "label_strategy",
+        "loss_type",
+        "importance_weight_max",
         "split_unit",
         "selection_metric",
         "best_metric_value",
@@ -384,9 +518,13 @@ def main() -> None:
                 "model": args.model,
                 "kind": args.kind,
                 "layer": args.layer,
+                "feature_kind": feature_kind,
+                "feature_layer": feature_layer,
                 "rank": args.rank,
                 "keep_frac": keep_frac,
                 "label_strategy": label_tag,
+                "loss_type": args.loss_type,
+                "importance_weight_max": args.importance_weight_max,
                 "split_unit": args.split_unit,
                 "selection_metric": args.selection_metric,
                 "best_metric_value": best_metric,

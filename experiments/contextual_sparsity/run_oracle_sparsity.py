@@ -10,7 +10,7 @@ from typing import Iterable
 
 import torch
 from tqdm import tqdm
-from transformers import AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -18,6 +18,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from models.opt.modeling_opt import OPTForCausalLM  # noqa: E402
 
+from experiments.common import modeling as common_modeling  # noqa: E402
+from experiments.common.adapters import get_model_adapter  # noqa: E402
+from experiments.common.targets import ATTENTION_GRANULARITIES  # noqa: E402
 from data import build_token_blocks, make_dataloader  # noqa: E402
 from hooks import OracleMaskApplier, OracleMaskRecorder, layer_stats_as_rows, merge_layer_stats  # noqa: E402
 from metrics import MetricTotals  # noqa: E402
@@ -28,7 +31,7 @@ DEFAULT_ATTN_KEEP_FRACS = [0.25, 0.50, 1.0]
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Oracle contextual sparsity experiment for local OPT checkpoints.")
+    parser = argparse.ArgumentParser(description="Oracle contextual sparsity experiment for local decoder-only checkpoints.")
     parser.add_argument("--models", nargs="+", default=["opt-125m", "opt-350m"])
     parser.add_argument("--model-root", default="~/models")
     parser.add_argument("--dataset", choices=["wikitext", "c4"], default="wikitext")
@@ -41,6 +44,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-sequences", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--mode", choices=["mlp", "attn", "both"], default="both")
+    parser.add_argument("--attn-granularity", choices=ATTENTION_GRANULARITIES, default="query_head")
     parser.add_argument("--mlp-keep-fracs", nargs="+", type=float, default=DEFAULT_MLP_KEEP_FRACS)
     parser.add_argument("--attn-keep-fracs", nargs="+", type=float, default=DEFAULT_ATTN_KEEP_FRACS)
     parser.add_argument("--device", default="cuda")
@@ -61,6 +65,43 @@ def torch_dtype(name: str, device: torch.device) -> torch.dtype:
 
 def expand_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def resolve_model_path(model_root: Path, model_name: str) -> Path:
+    candidate = Path(model_name).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (model_root / model_name).resolve()
+
+
+def output_model_name(model_name: str, model_path: Path) -> str:
+    candidate = Path(model_name).expanduser()
+    if candidate.is_absolute() or "/" in model_name:
+        return model_path.name
+    return model_name
+
+
+def get_decoder_layers(model) -> torch.nn.ModuleList:
+    core = getattr(model, "model", None)
+    if core is None:
+        raise RuntimeError(f"Unsupported model structure: {type(model).__name__} has no .model module.")
+    if hasattr(core, "decoder") and hasattr(core.decoder, "layers"):
+        return core.decoder.layers
+    if hasattr(core, "layers"):
+        return core.layers
+    raise RuntimeError(
+        f"Unsupported model structure: {type(model).__name__}. "
+        "Expected .model.decoder.layers or .model.layers."
+    )
+
+
+def load_causal_lm(model_path: Path, dtype: torch.dtype):
+    config = AutoConfig.from_pretrained(model_path, local_files_only=True)
+    if getattr(config, "model_type", None) == "opt":
+        model = OPTForCausalLM.from_pretrained(model_path, local_files_only=True, torch_dtype=dtype)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(model_path, local_files_only=True, dtype=dtype)
+    return model, config
 
 
 def sparsity_grid(mode: str, mlp_fracs: list[float], attn_fracs: list[float]) -> Iterable[tuple[float, float]]:
@@ -86,6 +127,7 @@ def evaluate_sparse_config(
     attn_keep_frac: float,
     model_name: str,
     run_id: str,
+    attn_granularity: str,
 ):
     totals = MetricTotals()
     combined_stats = {}
@@ -96,10 +138,11 @@ def evaluate_sparse_config(
             mode=mode,
             mlp_keep_frac=mlp_keep_frac,
             attn_keep_frac=attn_keep_frac,
+            attn_granularity=attn_granularity,
         ) as recorder:
             dense_logits = model(input_ids=input_ids, use_cache=False).logits.detach().cpu()
 
-        with OracleMaskApplier(model, mode=mode, masks=recorder.masks):
+        with OracleMaskApplier(model, mode=mode, masks=recorder.masks, attn_granularity=attn_granularity):
             sparse_logits = model(input_ids=input_ids, use_cache=False).logits.detach().cpu()
 
         totals.add(dense_logits, sparse_logits, input_ids.cpu())
@@ -134,9 +177,9 @@ def write_outputs(output_dir: Path, summary: dict, results: list[dict], layer_st
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu")
-    dtype = torch_dtype(args.dtype, device)
-    model_root = expand_path(args.model_root)
-    output_dir = expand_path(args.output_dir)
+    dtype = common_modeling.torch_dtype(args.dtype, device)
+    model_root = common_modeling.expand_path(args.model_root)
+    output_dir = common_modeling.expand_path(args.output_dir)
 
     results: list[dict] = []
     all_layer_stats: list[dict] = []
@@ -148,9 +191,10 @@ def main() -> None:
     }
 
     for model_name in args.models:
-        model_path = model_root / model_name
+        model_path = common_modeling.resolve_model_path(model_root, model_name)
         if not model_path.exists():
             raise FileNotFoundError(f"Model path does not exist: {model_path}")
+        result_model_name = common_modeling.output_model_name(model_name, model_path)
 
         print(f"\n=== Loading {model_name} from {model_path} ===")
         tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
@@ -168,12 +212,16 @@ def main() -> None:
         dataloader = make_dataloader(blocks, args.batch_size)
 
         try:
-            model = OPTForCausalLM.from_pretrained(model_path, local_files_only=True, torch_dtype=dtype)
+            model, config = common_modeling.load_causal_lm(model_path, dtype)
             model.to(device)
             model.eval()
+            adapter = get_model_adapter(model)
 
             for mlp_keep_frac, attn_keep_frac in sparsity_grid(args.mode, args.mlp_keep_fracs, args.attn_keep_fracs):
-                run_id = f"{model_name}_{args.mode}_mlp{mlp_keep_frac:g}_attn{attn_keep_frac:g}"
+                run_id = (
+                    f"{result_model_name}_{args.mode}_{args.attn_granularity}_"
+                    f"mlp{mlp_keep_frac:g}_attn{attn_keep_frac:g}"
+                )
                 print(f"Running {run_id}")
                 metrics, layer_stats = evaluate_sparse_config(
                     model=model,
@@ -182,14 +230,22 @@ def main() -> None:
                     mode=args.mode,
                     mlp_keep_frac=mlp_keep_frac,
                     attn_keep_frac=attn_keep_frac,
-                    model_name=model_name,
+                    model_name=result_model_name,
                     run_id=run_id,
+                    attn_granularity=args.attn_granularity,
                 )
                 row = {
-                    "model": model_name,
+                    "model": result_model_name,
+                    "model_type": getattr(config, "model_type", None),
                     "dataset": args.dataset,
                     "split": args.split,
                     "mode": args.mode,
+                    "adapter_name": adapter.adapter_name,
+                    "num_layers": adapter.num_layers(),
+                    "num_attention_heads": adapter.num_attention_heads(),
+                    "num_key_value_heads": adapter.num_key_value_heads(),
+                    "num_key_value_groups": adapter.num_key_value_groups(),
+                    "attn_granularity": args.attn_granularity,
                     "seq_len": args.seq_len,
                     "num_sequences": args.num_sequences,
                     "batch_size": args.batch_size,
@@ -202,6 +258,7 @@ def main() -> None:
                 for stat in layer_stats:
                     stat["mlp_keep_frac"] = mlp_keep_frac
                     stat["attn_keep_frac"] = attn_keep_frac
+                    stat["attn_granularity"] = args.attn_granularity
                 all_layer_stats.extend(layer_stats)
 
                 write_outputs(output_dir, summary, results, all_layer_stats)

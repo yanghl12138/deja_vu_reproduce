@@ -30,12 +30,17 @@ def _load_wikitext(root: Path, split: str, variant: str):
 
 
 def _load_c4(root: Path, split: str, shards: int):
-    if split != "train":
-        raise ValueError("Local C4 mirror only exposes train shards in this project.")
     c4_en_dir = root if root.name == "en" else root / "en"
-    files = sorted(glob.glob(str(c4_en_dir / "c4-train.*.json.gz")))[:shards]
+    if split == "train":
+        pattern = "c4-train.*.json.gz"
+    elif split in {"validation", "valid", "val"}:
+        pattern = "c4-validation.*.json.gz"
+        split = "validation"
+    else:
+        raise ValueError(f"Unsupported C4 split: {split!r}. Use train or validation.")
+    files = sorted(glob.glob(str(c4_en_dir / pattern)))[:shards]
     if not files:
-        raise FileNotFoundError(f"No C4 json.gz shards found under {c4_en_dir}.")
+        raise FileNotFoundError(f"No C4 {pattern} shards found under {c4_en_dir}.")
     return load_dataset("json", data_files={split: files}, split=split)
 
 

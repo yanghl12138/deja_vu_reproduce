@@ -11,21 +11,68 @@ def layer_dir(data_dir: str | Path, layer: int) -> Path:
     return Path(data_dir).expanduser().resolve() / f"layer_{layer}"
 
 
-def load_layer_tensors(data_dir: str | Path, layer: int, kind: str) -> tuple[torch.Tensor, torch.Tensor, dict]:
+def load_layer_metadata(data_dir: str | Path, layer: int) -> dict:
+    path = layer_dir(data_dir, layer)
+    metadata_path = path / "metadata.json"
+    if not metadata_path.exists():
+        raise FileNotFoundError(f"Missing metadata under {path}")
+    return json.loads(metadata_path.read_text())
+
+
+def load_layer_tensor(data_dir: str | Path, layer: int, kind: str, tensor_name: str) -> torch.Tensor:
     path = layer_dir(data_dir, layer)
     if kind not in {"mlp", "attn"}:
         raise ValueError(f"Unsupported kind: {kind}")
-    features_path = path / f"{kind}_features.pt"
-    importance_path = path / f"{kind}_importance.pt"
-    metadata_path = path / "metadata.json"
-    if not features_path.exists() or not importance_path.exists():
-        raise FileNotFoundError(f"Missing {kind} tensors under {path}")
-    if not metadata_path.exists():
-        raise FileNotFoundError(f"Missing metadata under {path}")
+    if tensor_name not in {"features", "importance"}:
+        raise ValueError(f"Unsupported tensor name: {tensor_name}")
 
-    features = torch.load(features_path, map_location="cpu").float()
-    importance = torch.load(importance_path, map_location="cpu").float()
-    metadata = json.loads(metadata_path.read_text())
+    tensor_path = path / f"{kind}_{tensor_name}.pt"
+    if tensor_path.exists():
+        return torch.load(tensor_path, map_location="cpu").float()
+
+    shard_path = path / "shards"
+    shards = sorted(shard_path.glob(f"{kind}_{tensor_name}_*.pt"))
+    if not shards:
+        raise FileNotFoundError(f"Missing {kind} {tensor_name} tensors under {path}")
+    return torch.cat([torch.load(p, map_location="cpu") for p in shards], dim=0).float()
+
+
+def load_layer_tensors(data_dir: str | Path, layer: int, kind: str) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    if kind not in {"mlp", "attn"}:
+        raise ValueError(f"Unsupported kind: {kind}")
+    features = load_layer_tensor(data_dir, layer, kind, "features")
+    importance = load_layer_tensor(data_dir, layer, kind, "importance")
+    metadata = load_layer_metadata(data_dir, layer)
+    return features, importance, metadata
+
+
+def load_paired_tensors(
+    data_dir: str | Path,
+    *,
+    feature_layer: int,
+    feature_kind: str,
+    target_layer: int,
+    target_kind: str,
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    features = load_layer_tensor(data_dir, feature_layer, feature_kind, "features")
+    importance = load_layer_tensor(data_dir, target_layer, target_kind, "importance")
+    feature_metadata = load_layer_metadata(data_dir, feature_layer)
+    target_metadata = load_layer_metadata(data_dir, target_layer)
+    if features.shape[0] != importance.shape[0]:
+        raise ValueError(
+            "Mismatched token counts for paired predictor tensors: "
+            f"{feature_kind}@{feature_layer} features={tuple(features.shape)}, "
+            f"{target_kind}@{target_layer} importance={tuple(importance.shape)}"
+        )
+    metadata = {
+        **target_metadata,
+        "feature_kind": feature_kind,
+        "feature_layer": feature_layer,
+        "target_kind": target_kind,
+        "target_layer": target_layer,
+        "feature_metadata": feature_metadata,
+        "target_metadata": target_metadata,
+    }
     return features, importance, metadata
 
 

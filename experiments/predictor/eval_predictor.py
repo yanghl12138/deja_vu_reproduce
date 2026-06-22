@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 from tqdm import tqdm
-from transformers import AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -22,6 +22,9 @@ PREDICTOR_DIR = Path(__file__).resolve().parent
 
 from data import build_token_blocks, make_dataloader  # noqa: E402
 from metrics import MetricTotals  # noqa: E402
+from experiments.common import modeling as common_modeling  # noqa: E402
+from experiments.common.adapters import get_model_adapter  # noqa: E402
+from experiments.common.targets import AttentionQueryHeadTarget  # noqa: E402
 from models.opt.modeling_opt import OPTForCausalLM  # noqa: E402
 
 
@@ -53,6 +56,7 @@ MaskStats = _hooks.MaskStats
 OracleAndPredictorMaskRecorder = _hooks.OracleAndPredictorMaskRecorder
 PredictorMaskApplier = _hooks.PredictorMaskApplier
 StaticMaskApplier = _hooks.StaticMaskApplier
+model_num_layers = _hooks.model_num_layers
 
 
 def parse_args() -> argparse.Namespace:
@@ -74,6 +78,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mlp-keep-frac", type=float, default=0.10)
     parser.add_argument("--attn-keep-frac", type=float, default=0.50)
     parser.add_argument("--kinds", nargs="+", choices=["mlp", "attn"], default=["mlp", "attn"])
+    parser.add_argument("--layer-start", type=int, default=0, help="First target layer to load/evaluate.")
+    parser.add_argument("--layer-end", type=int, default=None, help="Exclusive target layer end. Defaults to num_hidden_layers.")
     parser.add_argument("--allow-missing-layers", action="store_true")
     parser.add_argument("--output-dir", default="outputs/predictor_eval/opt-125m")
     return parser.parse_args()
@@ -81,6 +87,20 @@ def parse_args() -> argparse.Namespace:
 
 def expand_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def resolve_model_path(model_root: Path, model_name: str) -> Path:
+    candidate = Path(model_name).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (model_root / model_name).resolve()
+
+
+def output_model_name(model_name: str, model_path: Path) -> str:
+    candidate = Path(model_name).expanduser()
+    if candidate.is_absolute() or "/" in model_name:
+        return model_path.name
+    return model_name
 
 
 def torch_dtype(name: str, device: torch.device) -> torch.dtype:
@@ -93,25 +113,41 @@ def torch_dtype(name: str, device: torch.device) -> torch.dtype:
     }[name]
 
 
+def load_causal_lm(model_path: Path, dtype: torch.dtype):
+    config = AutoConfig.from_pretrained(model_path, local_files_only=True)
+    if getattr(config, "model_type", None) == "opt":
+        model = OPTForCausalLM.from_pretrained(model_path, local_files_only=True, torch_dtype=dtype)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(model_path, local_files_only=True, dtype=dtype)
+    return model, config
+
+
 def load_predictors(
     predictor_dir: Path,
     kinds: list[str],
     num_layers: int,
+    layer_start: int,
+    layer_end: int,
     device: torch.device,
     allow_missing: bool,
-) -> tuple[dict[tuple[str, int], torch.nn.Module], list[dict]]:
+) -> tuple[dict[tuple[str, int], torch.nn.Module], dict[tuple[str, int], tuple[str, int]], list[dict]]:
     predictors = {}
+    feature_sources = {}
     missing = []
     for kind in kinds:
-        for layer in range(num_layers):
+        for layer in range(layer_start, layer_end):
             path = predictor_dir / kind / f"layer_{layer}.pt"
             if not path.exists():
                 missing.append({"kind": kind, "layer": layer, "path": str(path)})
                 continue
-            predictor, _ = load_predictor_checkpoint(path, map_location=device)
+            predictor, checkpoint = load_predictor_checkpoint(path, map_location=device)
             predictor.to(device)
             predictor.eval()
             predictors[(kind, layer)] = predictor
+            feature_sources[(kind, layer)] = (
+                checkpoint.get("feature_kind", kind),
+                int(checkpoint.get("feature_layer", layer)),
+            )
 
     if missing and not allow_missing:
         preview = ", ".join(f"{m['kind']}:{m['layer']}" for m in missing[:8])
@@ -121,7 +157,7 @@ def load_predictors(
         )
     if not predictors:
         raise RuntimeError("No predictor checkpoints were loaded.")
-    return predictors, missing
+    return predictors, feature_sources, missing
 
 
 def merge_stats(target: dict[tuple[str, int], MaskStats], source: dict[tuple[str, int], MaskStats]) -> None:
@@ -141,7 +177,7 @@ def prefixed(prefix: str, metrics: dict[str, float]) -> dict[str, float]:
 
 
 @torch.no_grad()
-def evaluate(model, dataloader, predictors, args, device: torch.device):
+def evaluate(model, dataloader, predictors, feature_sources, args, device: torch.device):
     oracle_totals = MetricTotals()
     predictor_totals = MetricTotals()
     all_stats: dict[tuple[str, int], MaskStats] = defaultdict(MaskStats)
@@ -153,6 +189,7 @@ def evaluate(model, dataloader, predictors, args, device: torch.device):
             predictors=predictors,
             mlp_keep_frac=args.mlp_keep_frac,
             attn_keep_frac=args.attn_keep_frac,
+            feature_sources=feature_sources,
         ) as recorder:
             dense_logits = model(input_ids=input_ids, use_cache=False).logits.detach().cpu()
 
@@ -164,6 +201,7 @@ def evaluate(model, dataloader, predictors, args, device: torch.device):
             predictors=predictors,
             mlp_keep_frac=args.mlp_keep_frac,
             attn_keep_frac=args.attn_keep_frac,
+            feature_sources=feature_sources,
         ):
             predictor_logits = model(input_ids=input_ids, use_cache=False).logits.detach().cpu()
 
@@ -198,10 +236,12 @@ def write_outputs(output_dir: Path, summary: dict, layer_rows: list[dict], resul
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu")
-    dtype = torch_dtype(args.dtype, device)
-    model_path = expand_path(args.model_root) / args.model
-    predictor_dir = expand_path(args.predictor_dir)
-    output_dir = expand_path(args.output_dir)
+    dtype = common_modeling.torch_dtype(args.dtype, device)
+    model_root = common_modeling.expand_path(args.model_root)
+    model_path = common_modeling.resolve_model_path(model_root, args.model)
+    result_model_name = common_modeling.output_model_name(args.model, model_path)
+    predictor_dir = common_modeling.expand_path(args.predictor_dir)
+    output_dir = common_modeling.expand_path(args.output_dir)
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     blocks = build_token_blocks(
@@ -217,35 +257,64 @@ def main() -> None:
     )
     dataloader = make_dataloader(blocks, args.batch_size)
 
-    model = OPTForCausalLM.from_pretrained(model_path, local_files_only=True, torch_dtype=dtype)
+    model, config = common_modeling.load_causal_lm(model_path, dtype)
     model.to(device)
     model.eval()
-    predictors, missing = load_predictors(
+    adapter = get_model_adapter(model)
+    num_layers = model_num_layers(model)
+    layer_end = num_layers if args.layer_end is None else args.layer_end
+    if args.layer_start < 0 or layer_end > num_layers or args.layer_start >= layer_end:
+        raise ValueError(
+            f"Invalid layer range [{args.layer_start}, {layer_end}) for "
+            f"{num_layers} layers"
+        )
+    predictors, feature_sources, missing = load_predictors(
         predictor_dir=predictor_dir,
         kinds=args.kinds,
-        num_layers=int(model.config.num_hidden_layers),
+        num_layers=num_layers,
+        layer_start=args.layer_start,
+        layer_end=layer_end,
         device=device,
         allow_missing=args.allow_missing_layers,
     )
 
-    oracle_metrics, predictor_metrics, layer_rows = evaluate(model, dataloader, predictors, args, device)
+    oracle_metrics, predictor_metrics, layer_rows = evaluate(model, dataloader, predictors, feature_sources, args, device)
     result_row = {
-        "model": args.model,
+        "model": result_model_name,
+        "model_type": getattr(config, "model_type", None),
+        "adapter_name": adapter.adapter_name,
         "dataset": args.dataset,
         "split": args.split,
         "seq_len": args.seq_len,
         "num_sequences": args.num_sequences,
         "batch_size": args.batch_size,
+        "layer_start": args.layer_start,
+        "layer_end": layer_end,
         "mlp_keep_frac": args.mlp_keep_frac,
         "attn_keep_frac": args.attn_keep_frac,
         "num_predictors": len(predictors),
+        "num_attention_heads": adapter.num_attention_heads(),
+        "num_key_value_heads": adapter.num_key_value_heads(),
+        "num_key_value_groups": adapter.num_key_value_groups(),
+        "attn_granularity": AttentionQueryHeadTarget.granularity,
         **prefixed("oracle", oracle_metrics),
         **prefixed("predictor", predictor_metrics),
     }
     summary = {
         "args": vars(args),
+        "model_path": str(model_path),
+        "model_name": result_model_name,
+        "model_type": getattr(config, "model_type", None),
+        "adapter_name": adapter.adapter_name,
         "effective_dtype": str(dtype).replace("torch.", ""),
         "device": str(device),
+        "num_attention_heads": adapter.num_attention_heads(),
+        "num_key_value_heads": adapter.num_key_value_heads(),
+        "num_key_value_groups": adapter.num_key_value_groups(),
+        "attn_granularity": AttentionQueryHeadTarget.granularity,
+        "layer_start": args.layer_start,
+        "layer_end": layer_end,
+        "feature_sources": {f"{kind}:{layer}": f"{src_kind}:{src_layer}" for (kind, layer), (src_kind, src_layer) in feature_sources.items()},
         "missing_layers": missing,
         "result": result_row,
         "layer_metric_means": {

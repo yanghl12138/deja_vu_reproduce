@@ -2,22 +2,23 @@
 
 这是 DejaVu 复现链路中的**实验 0**，放在 oracle contextual sparsity 和 predictor 训练之前。
 
-本实验只运行 dense forward，不应用 sparse mask，也不训练 predictor。目标是先回答一个更基础的问题：OPT 模型内部的 MLP neurons 和 attention heads 的重要性分布是否天然集中，是否存在可利用的结构化稀疏性。
+本实验只运行 dense forward，不应用 sparse mask，也不训练 predictor。目标是先回答一个更基础的问题：decoder-only LM 内部的 MLP neurons 和 attention heads 的重要性分布是否天然集中，是否存在可利用的结构化稀疏性。
 
 ## 测量口径
 
 MLP importance：
 
-- hook 每层 `fc1` 输出。
-- 经过该层 activation 后取绝对值：`activation(fc1_output).abs()`。
+- hook 每层 MLP 输出投影前的 intermediate。
+- OPT/ReLU FFN 中对应 `fc2` 输入，即 `activation(fc1_output).abs()`。
+- LLaMA/SwiGLU 中对应 `down_proj` 输入，即 `abs(silu(gate_proj(x)) * up_proj(x))`。
 - 在每个 token 的 `ffn_dim` neurons 上计算集中度。
 - 额外统计 `zero_ratio` 和 `near_zero_ratio`，默认 near-zero 阈值为 `1e-6`。
 
 Attention importance：
 
-- hook 每层 `self_attn.out_proj` 的输入。
-- reshape 为 `[batch, seq, num_heads, head_dim]`。
-- 每个 head 的 importance 定义为该 head output 的 L2 norm。
+- hook 每层 attention 输出投影的输入，OPT 为 `self_attn.out_proj`，LLaMA 为 `self_attn.o_proj`。
+- 默认 `--attn-granularity query_head`：reshape 为 `[batch, seq, num_heads, head_dim]`，每个 head 的 importance 定义为该 head output 的 L2 norm。
+- 可选 `--attn-granularity kv_group`：对 GQA 模型按共享 KV head 分组，每个 group 的 importance 为组内 query head output norm 之和。
 - 不使用 attention weights 判断 head 稀疏性，因为 DejaVu 关注的是 head output 对后续投影的贡献。
 
 ## 指标解释
@@ -63,6 +64,31 @@ uv run python experiments/component_sparsity/analyze_components.py \
   --dtype float16 \
   --output-dir outputs/component_sparsity
 ```
+
+LLaMA2-7B 配置：
+
+```bash
+uv run python experiments/component_sparsity/analyze_components.py \
+  --models /home/yang/models/Llama-2-7b-chat-hf \
+  --dataset wikitext \
+  --split validation \
+  --seq-len 256 \
+  --num-sequences 64 \
+  --batch-size 1 \
+  --mlp-keep-fracs 0.01 0.025 0.05 0.10 0.20 0.30 0.50 1.0 \
+  --attn-keep-fracs 0.25 0.50 0.75 1.0 \
+  --device cuda \
+  --dtype float16 \
+  --output-dir outputs/component_sparsity_llama2
+```
+
+LLaMA3-8B GQA KV-group 配置：
+
+```bash
+scripts/component_sparsity_llama3_8b_kv_group.sh
+```
+
+该模式下 Llama3-8B 的 attention `num_units_mean` 为 8，即 KV heads/groups 数量，而不是 32 个 query heads。
 
 也可以只测一个组件：
 

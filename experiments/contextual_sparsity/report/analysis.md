@@ -331,3 +331,85 @@ MLP coverage 随 keep_frac 增长很快；attention coverage 增长较慢。这�
 - 350M 是有价值的反例，提醒我们不要假设所有规模都单调受益。
 
 下一阶段应从 oracle 验证转向 predictor 数据收集与训练，并始终把 predictor 结果与本报告中的 oracle 上界进行对照。
+
+---
+
+## 12. LLaMA2-7B 扩展实验
+
+本节验证 `Llama-2-7b-chat-hf` 的 oracle contextual sparsity。该实验保留原有 OPT 实验口径不变；LLaMA2 使用单独的 SwiGLU/o_proj hook 路径。
+
+权重路径：
+
+```text
+/home/yang/models/Llama-2-7b-chat-hf
+```
+
+输出目录：
+
+```text
+outputs/contextual_sparsity_llama2
+```
+
+实验设置：
+
+| 模型 | 数据集 | seq_len | num_sequences | 统计 token 数 |
+|------|--------|---------|---------------|---------------|
+| Llama-2-7b-chat-hf | wikitext validation | 256 | 64 | 16,320 |
+
+LLaMA2 的 MLP 是 SwiGLU，因此 MLP oracle 不使用 OPT 的 `fc1` 口径，而是记录和 mask `down_proj` 输入：
+
+```text
+silu(gate_proj(x)) * up_proj(x)
+```
+
+Attention oracle 记录和 mask `self_attn.o_proj` 输入的 per-head output。
+
+### 12.1 正确性基线
+
+`mlp_keep=1.0, attn_keep=1.0` 时：
+
+| loss_delta | ppl_ratio | top1_agreement | logit_mse |
+|------------|-----------|----------------|-----------|
+| 0.0 | 1.0 | 1.0 | 0.0 |
+
+这说明 LLaMA2 hook 在不稀疏时不会改变模型输出。
+
+### 12.2 Oracle sparse forward 结果
+
+| mlp_keep | attn_keep | loss_delta | ppl_ratio | top1_agreement |
+|----------|-----------|------------|-----------|----------------|
+| 0.20 | 0.50 | 0.1510 | 1.1630 | 76.2% |
+| 0.20 | 0.75 | 0.0944 | 1.0990 | 80.0% |
+| 0.20 | 1.00 | 0.1290 | 1.1377 | 79.9% |
+| 0.30 | 0.50 | 0.0920 | 1.0964 | 78.8% |
+| 0.30 | 0.75 | 0.0296 | 1.0300 | 85.7% |
+| 0.30 | 1.00 | 0.0580 | 1.0598 | 86.8% |
+| 0.50 | 0.50 | 0.0599 | 1.0617 | 79.5% |
+| 0.50 | 0.75 | -0.0122 | 0.9879 | 89.8% |
+| 0.50 | 1.00 | 0.0153 | 1.0154 | 94.2% |
+| 1.00 | 0.50 | 0.0536 | 1.0551 | 79.3% |
+| 1.00 | 0.75 | -0.0332 | 0.9673 | 90.9% |
+| 1.00 | 1.00 | 0.0000 | 1.0000 | 100.0% |
+
+负的 `loss_delta` 表示该有限样本上 sparse logits 对真实 next token 的 CE 略低，不应解读为稀疏模型普遍更强；更稳妥的解释是该配置基本无损。
+
+### 12.3 Coverage 与敏感层
+
+| 配置 | MLP coverage | Attention coverage | 最弱层 |
+|------|--------------|--------------------|--------|
+| mlp=0.20, attn=1.00 | 59.6% | 100.0% | MLP layer 11: 57.1% |
+| mlp=0.30, attn=1.00 | 72.5% | 100.0% | MLP layer 11: 70.6% |
+| mlp=0.50, attn=1.00 | 88.6% | 100.0% | MLP layer 17: 87.7% |
+| mlp=1.00, attn=0.50 | 100.0% | 78.8% | Attn layer 12: 73.7% |
+| mlp=1.00, attn=0.75 | 100.0% | 92.3% | Attn layer 1: 89.4% |
+
+### 12.4 结论
+
+LLaMA2-7B 存在 oracle contextual sparsity，但形态不同于 OPT：
+
+1. **Attention 稀疏性可用**：`attn_keep=0.50` 单独使用时 `ppl_ratio=1.055`；`attn_keep=0.75` 基本无损。
+2. **SwiGLU MLP 需要更高 keep_frac**：`mlp_keep=0.20` 仍有 `ppl_ratio=1.138`；`mlp_keep=0.30` 降到 `1.060`；`mlp_keep=0.50` 才接近无损。
+3. **组合稀疏的合理起点是 `mlp_keep=0.30, attn_keep=0.75`**：该配置 `loss_delta=0.0296`, `ppl_ratio=1.030`。
+4. **更保守且近似无损的组合是 `mlp_keep=0.50, attn_keep=0.75`**：该配置在当前样本上 `ppl_ratio=0.988`，top1 agreement 为 89.8%。
+
+因此，LLaMA2 不能直接沿用 OPT 的 `mlp_keep=0.05/0.10` 配置。后续若训练 LLaMA2 predictor，建议先从 `mlp_keep=0.30/0.50` 和 `attn_keep=0.75` 开始。

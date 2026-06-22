@@ -165,13 +165,20 @@ class ComponentAccumulator:
 
 
 def aggregate_rows(layer_rows: list[dict]) -> list[dict]:
-    groups: dict[tuple[str, str, float], list[dict]] = {}
+    groups: dict[tuple[str, str, float, str], list[dict]] = {}
     for row in layer_rows:
-        key = (str(row["model"]), str(row["kind"]), float(row["keep_frac"]))
+        key = (
+            str(row["model"]),
+            str(row["kind"]),
+            float(row["keep_frac"]),
+            str(row.get("attn_granularity", "")),
+        )
         groups.setdefault(key, []).append(row)
 
     results = []
-    for (model, kind, keep_frac), rows in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1], item[0][2])):
+    for (model, kind, keep_frac, attn_granularity), rows in sorted(
+        groups.items(), key=lambda item: (item[0][0], item[0][1], item[0][2], item[0][3])
+    ):
         total_tokens = sum(int(row["num_tokens"]) for row in rows)
         total_units = sum(int(row["num_units"]) for row in rows)
         result = {
@@ -180,6 +187,7 @@ def aggregate_rows(layer_rows: list[dict]) -> list[dict]:
             "split": rows[0]["split"],
             "kind": kind,
             "keep_frac": keep_frac,
+            "attn_granularity": attn_granularity,
             "num_layers": len(rows),
             "num_tokens_per_layer": total_tokens / len(rows),
             "num_units_mean": total_units / len(rows),

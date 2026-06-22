@@ -2,7 +2,7 @@
 
 ## 执行摘要
 
-本实验是 DejaVu 复现链路中的**实验 0**。它只运行 dense forward，不做 sparse rerun，也不训练 predictor，目的是验证 OPT 模型内部 MLP neurons 和 attention heads 的 importance 是否天然集中。
+本实验是 DejaVu 复现链路中的**实验 0**。它只运行 dense forward，不做 sparse rerun，也不训练 predictor，目的是验证模型内部 MLP neurons 和 attention heads 的 importance 是否天然集中。
 
 结论：
 
@@ -43,11 +43,19 @@ MLP importance：
 activation(fc1_output).abs()
 ```
 
+对于 LLaMA/SwiGLU，使用进入 `down_proj` 的 gated intermediate：
+
+```text
+abs(silu(gate_proj(x)) * up_proj(x))
+```
+
 Attention importance：
 
 ```text
 norm(head_output), head_output 位于 out_proj 前
 ```
+
+对于 LLaMA，head output 位于 `o_proj` 前。
 
 核心指标：
 
@@ -114,3 +122,75 @@ Attention heads 的 importance 也不是完全均匀，但集中度远弱于 MLP
 3. 350M 保留为反例，不建议用极端 MLP keep=1%/2.5% 做主目标。
 4. Attention predictor 先用 `attn_keep=0.50`，不要直接压到 0.25。
 5. 后续 C4 复核应同时跑 component sparsity 和 oracle sparsity，确认 wikitext 结论是否稳定。
+
+---
+
+## 7. LLaMA2-7B 扩展实验
+
+本节验证 `Llama-2-7b-chat-hf` 的组件原生稀疏性。权重路径：
+
+```text
+/home/yang/models/Llama-2-7b-chat-hf
+```
+
+实验设置：
+
+| 模型 | 数据集 | seq_len | num_sequences | tokens/layer | 输出目录 |
+|------|--------|---------|---------------|--------------|----------|
+| Llama-2-7b-chat-hf | wikitext validation | 256 | 64 | 16,384 | `outputs/component_sparsity_llama2/Llama-2-7b-chat-hf` |
+
+LLaMA2 的 MLP 是 SwiGLU，因此 MLP importance 不是 ReLU 的非零激活比例，而是 `down_proj` 输入的 gated intermediate magnitude：
+
+```text
+abs(silu(gate_proj(x)) * up_proj(x))
+```
+
+### 7.1 LLaMA2 MLP 稀疏程度
+
+| keep_frac | coverage |
+|-----------|----------|
+| 1% | 10.4% |
+| 2.5% | 17.9% |
+| 5% | 27.1% |
+| 10% | 40.8% |
+| 20% | 59.6% |
+| 30% | 72.5% |
+| 50% | 88.7% |
+| 100% | 100.0% |
+
+其他聚合指标：
+
+| effective_fraction | gini | normalized_entropy | top1_share | zero_ratio | near_zero_ratio |
+|--------------------|------|--------------------|------------|------------|-----------------|
+| 53.5% | 0.579 | 0.932 | 0.57% | 0.0016% | 0.0284% |
+
+结论：LLaMA2-7B 的 SwiGLU MLP 存在 importance 集中，但不是 OPT ReLU MLP 那种“极强零稀疏”。保留 10% intermediate channels 只覆盖约 40.8% importance；需要保留约 30% 才覆盖 72.5%，保留 50% 才接近 88.7%。这说明 LLaMA2 的 component sparsity 更偏“长尾集中”，而不是大量精确零激活。
+
+按层看，MLP keep=10% 最弱层是 layer 7，coverage 约 38.1%；最强层是 layer 31，coverage 约 50.8%。后层 MLP 更集中。
+
+### 7.2 LLaMA2 Attention Head 稀疏程度
+
+| keep_frac | coverage |
+|-----------|----------|
+| 25% | 55.5% |
+| 50% | 78.3% |
+| 75% | 92.0% |
+| 100% | 100.0% |
+
+其他聚合指标：
+
+| effective_fraction | gini | normalized_entropy | top1_share |
+|--------------------|------|--------------------|------------|
+| 72.7% | 0.421 | 0.905 | 13.4% |
+
+结论：LLaMA2-7B attention head 也存在重要性集中，强度与 OPT attention 类似或略强。保留 50% heads 覆盖 78.3%，保留 75% heads 覆盖 92.0%。按层看，keep=50% 最弱层是 layer 12，coverage 约 73.3%；最强层是 layer 26，coverage 约 82.6%。
+
+### 7.3 与 OPT 结果的差异
+
+LLaMA2-7B 的 attention head 稀疏性与 OPT 大模型接近，但 MLP 结论明显不同：
+
+- OPT/ReLU MLP 中大量 activation 精确为 0，1.3B/6.7B 的 5% neurons 可覆盖 97.6%/98.9% importance。
+- LLaMA2/SwiGLU MLP 几乎没有精确零，5% channels 只覆盖 27.1%，10% channels 覆盖 40.8%。
+- 因此后续如果做 LLaMA2 oracle sparse forward，MLP keep_frac 不应直接沿用 OPT 的 5%-10% 主配置；更合理的初始 sweep 是 20%/30%/50%。
+
+当前实验只证明 LLaMA2 中组件 importance 存在集中趋势。是否能端到端保持 loss，需要继续做 LLaMA2 的 oracle contextual sparsity 实验。
