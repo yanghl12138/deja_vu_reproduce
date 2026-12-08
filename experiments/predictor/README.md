@@ -27,8 +27,7 @@ The first supported target was `opt-125m`; the CLIs also accept local OPT
 checkpoints and the local LLaMA2-7B checkpoint at
 `/home/yang/models/Llama-2-7b-chat-hf` as long as GPU memory is sufficient.
 
-Current four-model results are summarized in
-`experiments/predictor/report/analysis.md`.
+实验结果、消融和阶段性结论统一记录在 [Predictor 分析](<../../discussion/predictor.md>)；阅读时区分早期 wikitext 小样本与后续 C4 大样本配置。
 
 ## 1. Collect Data
 
@@ -129,6 +128,51 @@ uv run python experiments/predictor/train_predictor.py \
   --mlp-label-strategy topk \
   --output-dir outputs/predictors_mlp_topk/opt-125m
 ```
+
+### Optional signed pre-ReLU labels (OPT only)
+
+The historical OPT-125M comparison supports a separate signed fc1 sidecar. Collect
+one layer at a time, preserving the original cache; feature and post-ReLU
+importance must match it exactly after the historical float16 storage conversion:
+
+```bash
+uv run python experiments/predictor/collect_data.py \
+  --model opt-125m --dataset wikitext --split train \
+  --seq-len 256 --num-sequences 64 --batch-size 1 --dtype bfloat16 \
+  --device cuda --collect-kinds mlp --layer 0 \
+  --preactivation-reference-dir outputs/predictor_data/opt-125m/wikitext_train \
+  --output-dir outputs/pre_relu_topk_20261105/preactivation
+
+uv run python experiments/predictor/train_predictor.py \
+  --kind mlp --model opt-125m --layer 0 \
+  --data-dir outputs/predictor_data/opt-125m/wikitext_train \
+  --preactivation-dir outputs/pre_relu_topk_20261105/preactivation \
+  --mlp-label-strategy pre_relu_topk --loss-type pos_weighted_bce \
+  --rank 1000 --epochs 100 --save-epochs 5 20 50 100 \
+  --batch-size 512 --lr 1e-4 --weight-decay 0.01 \
+  --valid-ratio 0.05 --split-unit sequence --seed 0 --device cuda \
+  --mlp-keep-frac 0.10 --selection-metric recall_at_k \
+  --output-dir outputs/pre_relu_topk_20261105/predictors
+```
+
+The sidecar stores signed float32 values in `layer_N/mlp_preactivation.pt` plus
+metadata; labels use descending signed values (not absolute values), breaking
+exact ties by neuron index. Original features and nonnegative importance remain
+the training input and evaluation reference. Both `pos_weighted_bce` and
+`importance_weighted_bce` are supported; the frozen factorial protocol still
+rejects this label strategy. For the weighted extension, change only
+`--loss-type importance_weighted_bce --importance-weight-max 10` and use a new
+output directory. Weights come from original **post-ReLU** importance, never
+signed preactivation; pos_weight is retained. Legacy full-cache class weighting
+and post-ReLU recall@K selection are unchanged. Already aligned sidecars are
+reused without recollection.
+
+`--save-epochs` is optional. It saves compatible best/last checkpoints under
+`<output-dir>/epochsE/mlp`, with `epoch_budget`, `best_epoch`, `state_epoch`, and
+label provenance. Use `--predictor-dir <output-dir>/epochsE` for evaluation.
+Full epoch logs remain under the parent output directory. Existing calls without
+these new options retain their original behavior. Experiment scope and results
+belong in [Predictor discussion](<../../discussion/predictor.md>).
 
 For the importance-weighted BCE ablation, keep the same top-k labels but weight
 elementwise BCE by normalized activation importance:
@@ -445,7 +489,8 @@ bash scripts/predictor_compare_125m_mlp_importance_weighted_long_epochs.sh
 ## Notes
 
 - Predictor architecture is intentionally DejaVu-style low-rank linear:
-  `Linear(hidden, rank, bias=False) -> Linear(rank, target, bias=False)`.
+  `Linear(hidden, rank, bias=False) -> Linear(rank, target, bias=False)`, default `rank=1000`.
+- OPT retains the `fc1` output importance and pre-`out_proj` head-output norm semantics; LLaMA2 uses the SwiGLU `down_proj` input and pre-`o_proj` head-output norm described above. Keep both the original nonzero-label and top-k-label MLP baselines for LLaMA2.
 - This is still hook-based sparse simulation. It does not implement sparse
   kernels or measure wall-clock speedup.
 - Do not modify `models/opt/modeling_opt.py` for these experiments.

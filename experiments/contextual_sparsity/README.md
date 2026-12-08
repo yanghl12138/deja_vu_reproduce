@@ -8,6 +8,8 @@ inference and uses the current token's true intermediate activations to choose
 the top-k MLP neurons and attention heads. It then reruns the same batch with
 those oracle masks and compares the sparse output with the dense output.
 
+实验结果与阶段结论见 [Oracle 分析](<../../discussion/contextual_sparsity.md>) 和 [LLaMA3/GQA 比较](<../../discussion/llama3_gqa.md>)。
+
 ## What Is Measured
 
 - `dense_loss` / `dense_ppl`: baseline language modeling loss and perplexity.
@@ -33,8 +35,13 @@ uv run python experiments/contextual_sparsity/run_oracle_sparsity.py \
   --num-sequences 2 \
   --batch-size 1 \
   --device cpu \
-  --dtype float32
+  --dtype float32 \
+  --mlp-keep-fracs 1.0 \
+  --attn-keep-fracs 1.0 \
+  --output-dir outputs/contextual_sparsity_smoke
 ```
+
+全保留正确性基线应满足：`loss_delta=0.0`、`logit_mse=0.0`、`top1_agreement=1.0`。
 
 ## Default Run
 

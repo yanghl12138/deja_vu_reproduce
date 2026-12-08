@@ -4,6 +4,8 @@
 
 本实验只运行 dense forward，不应用 sparse mask，也不训练 predictor。目标是先回答一个更基础的问题：decoder-only LM 内部的 MLP neurons 和 attention heads 的重要性分布是否天然集中，是否存在可利用的结构化稀疏性。
 
+实验结果与阶段结论见 [组件原生稀疏性分析](<../../discussion/component_sparsity.md>)。
+
 ## 测量口径
 
 MLP importance：
