@@ -19,7 +19,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 PREDICTOR_DIR = Path(__file__).resolve().parent
 
-from dataset import PredictorLayerDataset, labels_from_importance, load_paired_tensors, topk_mask  # noqa: E402
+from dataset import (  # noqa: E402
+    PredictorLayerDataset,
+    labels_from_importance,
+    labels_from_preactivation,
+    load_mlp_preactivation,
+    load_paired_tensors,
+    topk_mask,
+)
 
 
 def _load_local_models_module():
@@ -55,6 +62,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--rank", type=int, default=1000)
     parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument(
+        "--save-epochs", nargs="+", type=int, default=None,
+        help="Also save best/last at these epochs under <output-dir>/epochsE/<kind>.",
+    )
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
@@ -68,9 +79,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mlp-keep-frac", type=float, default=0.10)
     parser.add_argument(
         "--mlp-label-strategy",
-        choices=["nonzero", "topk"],
+        choices=["nonzero", "topk", "pre_relu_topk"],
         default="nonzero",
-        help="MLP labels: DejaVu-style nonzero activation labels or top-k importance labels.",
+        help="MLP labels: nonzero, post-ReLU top-k, or signed pre-ReLU top-k (OPT only).",
+    )
+    parser.add_argument(
+        "--preactivation-dir", default=None,
+        help="Separate signed sidecar root for pre_relu_topk; original importance remains unchanged.",
     )
     parser.add_argument("--attn-keep-frac", type=float, default=0.50)
     parser.add_argument(
@@ -104,6 +119,15 @@ def parse_args() -> argparse.Namespace:
         help="Metric used to choose layer_<idx>.pt and layer_<idx>_best.pt.",
     )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--protocol-id", choices=["opt-predictor-factorial-v1"], default=None)
+    parser.add_argument("--valid-data-dir", help="v1 independent valid cache (never an internal split)")
+    parser.add_argument("--max-steps", type=int, default=4096)
+    parser.add_argument("--valid-every", type=int, default=128)
+    parser.add_argument("--save-steps", nargs="+", type=int, default=[128, 512, 2048, 4096])
+    parser.add_argument("--microbatch", type=int, default=128)
+    parser.add_argument("--n-blocks", type=int, default=256)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--diagnostic", action="store_true", help="v1 non-formal short/tiny CPU test")
     return parser.parse_args()
 
 
@@ -138,7 +162,7 @@ def selection_is_better(metric_name: str, current: float, best: float | None) ->
 
 
 def copy_state_dict_to_cpu(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-    return {key: value.detach().cpu() for key, value in model.state_dict().items()}
+    return {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
 
 
 def prepare_csv_for_append(path: Path, fieldnames: list[str]) -> bool:
@@ -259,6 +283,53 @@ def evaluate(
 
 def main() -> None:
     args = parse_args()
+    if args.mlp_label_strategy == "pre_relu_topk":
+        if args.protocol_id:
+            raise ValueError("pre_relu_topk is not part of the frozen factorial protocol")
+        if args.kind != "mlp" or not Path(args.model).name.startswith("opt-"):
+            raise ValueError("pre_relu_topk supports only OPT/ReLU MLP targets")
+        if not args.preactivation_dir:
+            raise ValueError("pre_relu_topk requires --preactivation-dir")
+    elif args.preactivation_dir:
+        raise ValueError("--preactivation-dir requires --mlp-label-strategy pre_relu_topk")
+    save_epochs = set(args.save_epochs or [])
+    if args.save_epochs is not None:
+        if args.protocol_id:
+            raise ValueError("--save-epochs is only supported by the legacy epoch-based trainer")
+        if any(epoch < 1 or epoch > args.epochs for epoch in save_epochs):
+            raise ValueError("--save-epochs must be between 1 and --epochs")
+    if args.protocol_id:
+        from experiments.predictor.factorial_core import METHODS, digest, matrix, read_json
+        from experiments.predictor.factorial_train import train_layer
+        from experiments.predictor.factorial import gpu_lock, frozen_config
+        if args.kind != "mlp" or (args.feature_kind not in {None, "mlp"}) or args.feature_layer not in {None, args.layer}:
+            raise ValueError("v1 supports only same-layer MLP")
+        if not args.valid_data_dir:
+            raise ValueError("v1 requires independent --valid-data-dir")
+        if args.importance_weight_max != 10.:
+            raise ValueError("v1 freezes importance cap at 10")
+        train_dir, valid_dir = Path(args.data_dir), Path(args.valid_data_dir)
+        if not (train_dir / "layer_manifest.json").exists():
+            train_dir = train_dir / f"layer_{args.layer}"
+        if not (valid_dir / "layer_manifest.json").exists():
+            valid_dir = valid_dir / f"layer_{args.layer}"
+        meta = read_json(train_dir / "layer_manifest.json")
+        method = next(key for key, pair in METHODS.items() if pair == (args.mlp_label_strategy, args.loss_type))
+        config = frozen_config(next(c for c in matrix() if c["model"] == args.model))
+        config.update(corpus=meta["pool_manifest"]["corpus"], n_blocks=args.n_blocks, seed=args.seed,
+            seq_len=meta["seq_len"], matrix="main" if args.mlp_keep_frac == .3 else "extension",
+            eval_domains=[meta["pool_manifest"]["corpus"], "c4" if meta["pool_manifest"]["corpus"] == "wikitext" else "wikitext"],
+            method=method, label_strategy=args.mlp_label_strategy, loss_type=args.loss_type,
+            k=args.mlp_keep_frac, K=max(1, round(meta["output_dim"] * args.mlp_keep_frac)),
+            rank=args.rank, max_steps=args.max_steps, effective_batch=args.batch_size,
+            valid_interval=args.valid_every, save_steps=args.save_steps, lr=args.lr, weight_decay=args.weight_decay,
+            diagnostic=args.diagnostic, input_dim=meta["input_dim"], output_dim=meta["output_dim"])
+        config["config_id"] = digest({k: v for k, v in config.items() if k != "config_id"})[:20]
+        with gpu_lock(args.output_dir, args.device):
+            result = train_layer(train_dir, valid_dir, Path(args.output_dir) / f"layer_{args.layer}", config,
+                args.layer, args.device, args.microbatch, args.resume)
+        print(json.dumps(result, allow_nan=False))
+        return
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -274,12 +345,28 @@ def main() -> None:
         target_layer=args.layer,
         target_kind=args.kind,
     )
-    labels = labels_from_importance(
-        args.kind,
-        importance,
-        keep_frac,
-        mlp_label_strategy=args.mlp_label_strategy,
-    )
+    label_provenance = None
+    if args.mlp_label_strategy == "pre_relu_topk":
+        if features.ndim != 2 or not torch.isfinite(features).all():
+            raise ValueError("Invalid or non-finite original features")
+        if importance.ndim != 2 or not torch.isfinite(importance).all() or (importance < 0).any():
+            raise ValueError("Expected finite, nonnegative post-ReLU importance")
+        if Path(str(metadata["target_metadata"].get("model", ""))).name != Path(args.model).name:
+            raise ValueError("Target cache model does not match --model")
+        preactivation, label_provenance = load_mlp_preactivation(
+            args.preactivation_dir, args.layer, importance, metadata["target_metadata"],
+        )
+        labels = labels_from_preactivation(preactivation, keep_frac)
+        del preactivation
+        label_provenance["tie_break"] = "score_descending_then_neuron_index_ascending"
+        label_provenance["source"] = "signed_fc1_output_before_relu"
+    else:
+        labels = labels_from_importance(
+            args.kind,
+            importance,
+            keep_frac,
+            mlp_label_strategy=args.mlp_label_strategy,
+        )
 
     dataset = PredictorLayerDataset(features, importance, labels)
     split_group_size = int(metadata.get("seq_len", 1)) if args.split_unit == "sequence" else 1
@@ -316,6 +403,59 @@ def main() -> None:
         epoch_log_csv.unlink()
     if epoch_log_jsonl.exists():
         epoch_log_jsonl.unlink()
+
+    def save_checkpoints(destination: Path, epoch_budget: int) -> tuple[Path, Path, Path]:
+        destination.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = destination / f"layer_{args.layer}.pt"
+        best_checkpoint_path = destination / f"layer_{args.layer}_best.pt"
+        last_checkpoint_path = destination / f"layer_{args.layer}_last.pt"
+        best_epoch = best_metrics["epoch"] if best_metrics else None
+        checkpoint = {
+            "state_dict": best_state or copy_state_dict_to_cpu(model),
+            "kind": args.kind,
+            "model": args.model,
+            "layer": args.layer,
+            "feature_kind": feature_kind,
+            "feature_layer": feature_layer,
+            "target_kind": args.kind,
+            "target_layer": args.layer,
+            "rank": args.rank,
+            "input_dim": input_dim,
+            "output_dim": output_dim,
+            "keep_frac": keep_frac,
+            "label_strategy": label_tag,
+            "label_provenance": label_provenance,
+            "loss_type": args.loss_type,
+            "importance_weight_max": args.importance_weight_max,
+            "pos_weight_value": pos_weight_value,
+            "pos_weight_scope": "all_cached_labels_legacy",
+            "metadata": metadata,
+            "history": history,
+            "epoch_budget": epoch_budget,
+            "best_epoch": best_epoch,
+            "state_epoch": best_epoch,
+            "split_unit": args.split_unit,
+            "split_group_size": split_group_size,
+            "train_num_tokens": len(train_idx),
+            "valid_num_tokens": len(valid_idx),
+            "selection_metric": args.selection_metric,
+            "best_metric_value": best_metric,
+            "best_metrics": best_metrics,
+            "best_recall_at_k": best_metrics["recall_at_k"] if best_metrics else None,
+            "epoch_log_csv": str(epoch_log_csv),
+            "epoch_log_jsonl": str(epoch_log_jsonl),
+        }
+        # Tensor copies and torch.save do not consume training/sampler RNG.
+        torch.save(checkpoint, checkpoint_path)
+        torch.save(checkpoint, best_checkpoint_path)
+        last_checkpoint = {
+            **checkpoint,
+            "state_dict": copy_state_dict_to_cpu(model),
+            "state_epoch": epoch_budget,
+            "last_metrics": history[-1] if history else None,
+        }
+        torch.save(last_checkpoint, last_checkpoint_path)
+        return checkpoint_path, best_checkpoint_path, last_checkpoint_path
 
     for epoch in range(args.epochs):
         model.train()
@@ -445,48 +585,11 @@ def main() -> None:
                 + "\n"
             )
         print(json.dumps(metrics, sort_keys=True))
+        if epoch + 1 in save_epochs:
+            destination = Path(args.output_dir).expanduser().resolve() / f"epochs{epoch + 1}" / args.kind
+            save_checkpoints(destination, epoch + 1)
 
-    checkpoint_path = output_root / f"layer_{args.layer}.pt"
-    best_checkpoint_path = output_root / f"layer_{args.layer}_best.pt"
-    last_checkpoint_path = output_root / f"layer_{args.layer}_last.pt"
-    last_state = copy_state_dict_to_cpu(model)
-    checkpoint = {
-        "state_dict": best_state or model.state_dict(),
-        "kind": args.kind,
-        "model": args.model,
-        "layer": args.layer,
-        "feature_kind": feature_kind,
-        "feature_layer": feature_layer,
-        "target_kind": args.kind,
-        "target_layer": args.layer,
-        "rank": args.rank,
-        "input_dim": input_dim,
-        "output_dim": output_dim,
-        "keep_frac": keep_frac,
-        "label_strategy": label_tag,
-        "loss_type": args.loss_type,
-        "importance_weight_max": args.importance_weight_max,
-        "metadata": metadata,
-        "history": history,
-        "split_unit": args.split_unit,
-        "split_group_size": split_group_size,
-        "train_num_tokens": len(train_idx),
-        "valid_num_tokens": len(valid_idx),
-        "selection_metric": args.selection_metric,
-        "best_metric_value": best_metric,
-        "best_metrics": best_metrics,
-        "best_recall_at_k": best_metrics["recall_at_k"] if best_metrics else None,
-        "epoch_log_csv": str(epoch_log_csv),
-        "epoch_log_jsonl": str(epoch_log_jsonl),
-    }
-    torch.save(checkpoint, checkpoint_path)
-    torch.save(checkpoint, best_checkpoint_path)
-    last_checkpoint = {
-        **checkpoint,
-        "state_dict": last_state,
-        "last_metrics": history[-1] if history else None,
-    }
-    torch.save(last_checkpoint, last_checkpoint_path)
+    checkpoint_path, best_checkpoint_path, last_checkpoint_path = save_checkpoints(output_root, args.epochs)
 
     metrics_path = output_root / "metrics.csv"
     fieldnames = [

@@ -13,3 +13,7 @@ wheels/
 reference/
 outputs/
 logs/
+
+# Agent runtime state
+.agent-teams/
+.dsh/

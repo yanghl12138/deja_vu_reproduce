@@ -76,6 +76,57 @@ def load_paired_tensors(
     return features, importance, metadata
 
 
+def load_mlp_preactivation(
+    data_dir: str | Path,
+    layer: int,
+    importance: torch.Tensor,
+    target_metadata: dict,
+) -> tuple[torch.Tensor, dict]:
+    """Load signed targets separately; never replace post-ReLU importance."""
+    path = layer_dir(data_dir, layer) / "mlp_preactivation.pt"
+    metadata = load_layer_metadata(data_dir, layer)
+    required = ("model", "layer", "seq_len", "num_sequences", "dtype")
+    missing = [key for key in required if key not in metadata]
+    if missing:
+        raise ValueError(f"Missing preactivation metadata fields: {missing}")
+    if not Path(str(metadata["model"])).name.startswith("opt-"):
+        raise ValueError("pre_relu_topk supports only OPT/ReLU MLP targets")
+    if metadata["layer"] != layer:
+        raise ValueError("Preactivation metadata layer does not match requested layer")
+    for key in required:
+        if key in target_metadata and metadata[key] != target_metadata[key]:
+            raise ValueError(f"Preactivation metadata mismatch for {key}")
+    if metadata["dtype"] not in {"float16", "bfloat16", "float32"}:
+        raise ValueError("Unsupported preactivation collection dtype")
+    for key in ("seq_len", "num_sequences"):
+        if not isinstance(metadata[key], int) or metadata[key] <= 0:
+            raise ValueError(f"Invalid preactivation metadata {key}")
+    tensor = torch.load(path, map_location="cpu")
+    if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32:
+        raise ValueError("Preactivation sidecar must contain a float32 tensor")
+    if tensor.ndim != 2 or tensor.shape != importance.shape:
+        raise ValueError("Preactivation shape must match post-ReLU importance")
+    if tensor.shape[0] != metadata["seq_len"] * metadata["num_sequences"]:
+        raise ValueError("Preactivation token count does not match metadata")
+    if not torch.isfinite(tensor).all():
+        raise ValueError("Non-finite preactivation values")
+    return tensor, {"tensor_path": str(path), "metadata": metadata}
+
+
+def labels_from_preactivation(preactivation: torch.Tensor, keep_frac: float) -> torch.Tensor:
+    """Signed descending top-k; exact ties use ascending neuron index."""
+    if preactivation.ndim != 2 or preactivation.shape[-1] == 0:
+        raise ValueError("Expected a non-empty token-by-neuron preactivation matrix")
+    if not 0 < keep_frac <= 1:
+        raise ValueError("Preactivation keep fraction must be in (0, 1]")
+    if not torch.isfinite(preactivation).all():
+        raise ValueError("Non-finite preactivation values")
+    dim = preactivation.shape[-1]
+    keep = max(1, min(dim, int(round(dim * keep_frac))))
+    indices = torch.argsort(preactivation, dim=-1, descending=True, stable=True)[..., :keep]
+    return torch.zeros_like(preactivation).scatter_(-1, indices, 1.0)
+
+
 def labels_from_importance(
     kind: str,
     importance: torch.Tensor,

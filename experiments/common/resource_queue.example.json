@@ -1,0 +1,25 @@
+{
+  "tasks": [
+    {
+      "id": "first",
+      "command": ["python", "-c", "from pathlib import Path; Path('first.txt').write_text('first complete\\n')"],
+      "outputs": ["first.txt"],
+      "resource_class": "tiny-cpu-example",
+      "resources": {"ram_mb": 64, "gpu_mb": 0, "cpu_threads": 1, "disk_mb": 1, "estimate_source": "static tiny Python process estimate including margin"}
+    },
+    {
+      "id": "second",
+      "command": ["python", "-c", "from pathlib import Path; Path('second.txt').write_text('second complete\\n')"],
+      "outputs": ["second.txt"],
+      "resource_class": "tiny-cpu-example",
+      "resources": {"ram_mb": 64, "gpu_mb": 0, "cpu_threads": 1, "disk_mb": 1, "estimate_source": "static tiny Python process estimate including margin"}
+    },
+    {
+      "id": "verify",
+      "depends_on": ["first", "second"],
+      "command": ["python", "-c", "from pathlib import Path; assert Path('first.txt').is_file() and Path('second.txt').is_file(); Path('verified.txt').write_text('passed\\n')"],
+      "outputs": ["verified.txt"],
+      "resources": {"ram_mb": 64, "gpu_mb": 0, "cpu_threads": 1, "disk_mb": 1, "estimate_source": "static tiny Python process estimate including margin"}
+    }
+  ]
+}

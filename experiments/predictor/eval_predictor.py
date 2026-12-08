@@ -82,6 +82,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layer-end", type=int, default=None, help="Exclusive target layer end. Defaults to num_hidden_layers.")
     parser.add_argument("--allow-missing-layers", action="store_true")
     parser.add_argument("--output-dir", default="outputs/predictor_eval/opt-125m")
+    parser.add_argument("--protocol-id", choices=["opt-predictor-factorial-v1"], default=None)
+    parser.add_argument("--token-blocks", help="v1 frozen eval pool directory")
+    parser.add_argument("--config-json", help="v1 immutable config JSON (one configs.jsonl row)")
+    parser.add_argument("--checkpoint-kind", choices=["best", "last"], default="best")
     return parser.parse_args()
 
 
@@ -235,6 +239,21 @@ def write_outputs(output_dir: Path, summary: dict, layer_rows: list[dict], resul
 
 def main() -> None:
     args = parse_args()
+    if args.protocol_id:
+        from experiments.predictor.factorial import frozen_config, gpu_lock
+        from experiments.predictor.factorial_core import model_fingerprint, read_json
+        from experiments.predictor.factorial_lm import evaluate_config, load_opt
+        if not args.token_blocks or not args.config_json or args.allow_missing_layers:
+            raise ValueError("v1 requires --token-blocks/--config-json and forbids missing layers")
+        config = frozen_config(read_json(args.config_json))
+        model_path = resolve_model_path(expand_path(args.model_root), args.model)
+        fp = model_fingerprint(model_path)
+        with gpu_lock(args.output_dir, args.device):
+            model = load_opt(model_path, args.model, args.device)
+            result = evaluate_config(model, args.token_blocks, args.predictor_dir, args.output_dir,
+                                     config, args.checkpoint_kind, fp)
+        print(json.dumps(result, allow_nan=False))
+        return
     device = torch.device(args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu")
     dtype = common_modeling.torch_dtype(args.dtype, device)
     model_root = common_modeling.expand_path(args.model_root)
